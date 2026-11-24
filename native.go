@@ -63,6 +63,10 @@ func (tp *nativeTypeProvider) registerConversionsFunc(fun interface{}) error {
 		return fmt.Errorf("conversion must accept a single value, must not implement ref.Val")
 	}
 
+	if convertToCelType(typ.Out(0)) == nil {
+		return fmt.Errorf("conversion must return a value of a supported type, got %s", typ.Out(0))
+	}
+
 	tp.conversions[typ.In(0)] = &convertType{
 		targetType:  typ.Out(0),
 		convertFunc: reflect.ValueOf(fun),
@@ -129,6 +133,12 @@ func (tp *nativeTypeProvider) findStructRawType(structType string) (reflect.Type
 	return tp.toTargetType(rawType), true
 }
 
+// celType returns the CEL type of the Go type with the registered conversions, or nil if it is not supported.
+func (tp *nativeTypeProvider) celType(rawType reflect.Type) *types.Type {
+	typ, _ := convertToCelTypeVisiting(rawType, nil, tp.conversions)
+	return typ
+}
+
 func (tp *nativeTypeProvider) toTargetType(rawType reflect.Type) reflect.Type {
 	convertInfo, ok := tp.conversions[rawType]
 	if !ok {
@@ -165,7 +175,8 @@ func (tp *nativeTypeProvider) FindStructType(structType string) (*types.Type, bo
 		return tp.baseProvider.FindStructType(structType)
 	}
 
-	return types.NewTypeTypeWithParam(getTypeValue(rawType)), true
+	typ := convertToCelType(rawType)
+	return types.NewTypeTypeWithParam(typ), typ != nil
 }
 
 // FindStructFieldNames returns thet field names associated with the type, if the type
@@ -205,12 +216,16 @@ func (tp *nativeTypeProvider) FindStructFieldType(structType, fieldName string) 
 	}
 
 	fieldRawType := rawType.Field(fieldIndex)
-	if !fieldRawType.IsExported() || !isSupportedType(fieldRawType.Type) {
+	if !fieldRawType.IsExported() {
 		return nil, false
 	}
 
+	// The type of the field is the one the conversions give, so that is the one that has to be supported.
+	typ := tp.celType(fieldRawType.Type)
+	if typ == nil {
+		return nil, false
+	}
 	rawType = tp.toTargetType(fieldRawType.Type)
-	typ := getTypeValue(rawType)
 
 	ft := &types.FieldType{
 		Type: typ,
@@ -283,18 +298,46 @@ func (tp *nativeTypeProvider) NewValue(typeName string, fields map[string]ref.Va
 		}
 
 		refFieldDef := t.GetRawType().Field(fieldIndex)
-		if !refFieldDef.IsExported() || !isSupportedType(refFieldDef.Type) {
+		if !refFieldDef.IsExported() || tp.celType(refFieldDef.Type) == nil {
 			return types.NewErr("no such field: %s", fieldName)
 		}
-		fieldVal, err := val.ConvertToNative(refFieldDef.Type)
+		refFieldVal, err := convertToNativeValue(val, refFieldDef.Type)
 		if err != nil {
 			return types.NewErr(err.Error())
 		}
 		refField := refVal.FieldByIndex(refFieldDef.Index)
-		refFieldVal := reflect.ValueOf(fieldVal)
 		refField.Set(refFieldVal)
 	}
 	return tp.NativeToValue(refPtr.Interface())
+}
+
+// convertToNativeValue converts the CEL value to a value of the Go type.
+// For a pointer type that the value does not convert to itself, it converts to the element type and takes its address.
+func convertToNativeValue(val ref.Val, typ reflect.Type) (reflect.Value, error) {
+	native, err := val.ConvertToNative(typ)
+	if err == nil {
+		refVal := reflect.ValueOf(native)
+		if !refVal.IsValid() {
+			return reflect.Zero(typ), nil
+		}
+		if refVal.Type().AssignableTo(typ) {
+			return refVal, nil
+		}
+		err = fmt.Errorf("type conversion error from '%v' to '%v'", val.Type(), typ)
+	}
+	if typ.Kind() != reflect.Pointer {
+		return reflect.Value{}, err
+	}
+	if val == types.NullValue {
+		return reflect.Zero(typ), nil
+	}
+	elem, elemErr := convertToNativeValue(val, typ.Elem())
+	if elemErr != nil {
+		return reflect.Value{}, err
+	}
+	ptr := reflect.New(typ.Elem())
+	ptr.Elem().Set(elem)
+	return ptr, nil
 }
 
 // NativeToValue adapts native values to CEL values and will proxy to the composed type adapter

@@ -152,23 +152,11 @@ func getStructFields(typ reflect.Type, tagName string) []string {
 func isSupportedFieldType(refType reflect.Type) bool {
 	switch refType.Kind() {
 	case reflect.Ptr:
-		return isSupportedType(refType.Elem())
+		return convertToCelType(refType.Elem()) != nil
 	case reflect.Struct:
 		return true
 	case reflect.Map:
 		return refType.Key().Kind() == reflect.String
 	}
 	return false
-}
-
-func isSupportedType(refType reflect.Type) bool {
-	switch refType.Kind() {
-	case reflect.Chan, reflect.Complex64, reflect.Complex128, reflect.Func, reflect.UnsafePointer, reflect.Uintptr:
-		return false
-	case reflect.Array, reflect.Slice:
-		return isSupportedType(refType.Elem())
-	case reflect.Map:
-		return isSupportedType(refType.Key()) && isSupportedType(refType.Elem())
-	}
-	return true
 }

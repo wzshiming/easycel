@@ -21,12 +21,22 @@ var (
 type Registry struct {
 	nativeTypeProvider *nativeTypeProvider
 	funcs              map[string][]cel.FunctionOpt
-	variables          map[string]*cel.Type
+	overloads          map[string][]overload
+	variables          map[string]reflect.Type
 	registry           *types.Registry
 	adapter            types.Adapter
 	provider           types.Provider
 	tagName            string
 	libraryName        string
+}
+
+// overload is a registered function or method.
+// Its CEL types are only known once every conversion is registered, so they are worked out in CompileOptions.
+type overload struct {
+	args   []reflect.Type
+	result reflect.Type
+	member bool
+	opt    cel.OverloadOpt
 }
 
 type RegistryOption func(*Registry)
@@ -56,7 +66,8 @@ func WithTagName(tagName string) RegistryOption {
 func NewRegistry(libraryName string, opts ...RegistryOption) *Registry {
 	r := &Registry{
 		funcs:       make(map[string][]cel.FunctionOpt),
-		variables:   make(map[string]*cel.Type),
+		overloads:   make(map[string][]overload),
+		variables:   make(map[string]reflect.Type),
 		tagName:     "easycel",
 		libraryName: libraryName,
 	}
@@ -88,8 +99,25 @@ func (r *Registry) CompileOptions() []cel.EnvOption {
 	for name, fn := range r.funcs {
 		opts = append(opts, cel.Function(name, fn...))
 	}
+	for name, overloads := range r.overloads {
+		fn := make([]cel.FunctionOpt, 0, len(overloads))
+		for _, o := range overloads {
+			argsCelType := make([]*cel.Type, 0, len(o.args))
+			for _, arg := range o.args {
+				argsCelType = append(argsCelType, r.nativeTypeProvider.celType(arg))
+			}
+			resultType := r.nativeTypeProvider.celType(o.result)
+			overloadID := getOverloadID(name, argsCelType, resultType, o.member)
+			if o.member {
+				fn = append(fn, cel.MemberOverload(overloadID, argsCelType, resultType, o.opt))
+			} else {
+				fn = append(fn, cel.Overload(overloadID, argsCelType, resultType, o.opt))
+			}
+		}
+		opts = append(opts, cel.Function(name, fn...))
+	}
 	for name, typ := range r.variables {
-		opts = append(opts, cel.Variable(name, typ))
+		opts = append(opts, cel.Variable(name, r.nativeTypeProvider.celType(typ)))
 	}
 	opts = append(opts,
 		cel.CustomTypeAdapter(r),
@@ -163,11 +191,10 @@ func (r *Registry) RegisterVariable(name string, val interface{}) error {
 		return fmt.Errorf("variable %s already registered", name)
 	}
 	typ := reflect.TypeOf(val)
-	celType, ok := convertToCelType(typ)
-	if !ok {
+	if r.nativeTypeProvider.celType(typ) == nil {
 		return fmt.Errorf("variable %s type %s not supported", name, typ.String())
 	}
-	r.variables[name] = celType
+	r.variables[name] = typ
 	return nil
 }
 
@@ -189,7 +216,7 @@ func (r *Registry) RegisterConversion(fun any) error {
 func (r *Registry) registerTraits(v ref.Val) error {
 	typ := v.Type()
 
-	tv := getTypeValue(reflect.TypeOf(v))
+	tv := convertToCelType(reflect.TypeOf(v))
 
 	if _, ok := v.(traits.Adder); ok && typ.HasTrait(traits.AdderType) {
 		argsCelType := []*cel.Type{
@@ -347,33 +374,21 @@ func (r *Registry) registerFunction(name string, fun interface{}, member bool) e
 			return fmt.Errorf("method must have at least one argument")
 		}
 	}
-	argsCelType := make([]*cel.Type, 0, numIn)
-	argsReflectType := make([]reflect.Type, 0, numIn)
+	args := make([]reflect.Type, 0, numIn)
 	for i := 0; i < numIn; i++ {
 		in := typ.In(i)
-		celType, ok := convertToCelType(in)
-		if !ok {
+		if r.nativeTypeProvider.celType(in) == nil {
 			return fmt.Errorf("invalid input type %s", in.String())
 		}
-		argsCelType = append(argsCelType, celType)
-		argsReflectType = append(argsReflectType, in)
+		args = append(args, in)
 	}
 
 	out := typ.Out(0)
-	resultType, ok := convertToCelType(out)
-	if !ok {
+	if r.nativeTypeProvider.celType(out) == nil {
 		return fmt.Errorf("invalid output type %s", out.String())
 	}
 
-	overloadID := getOverloadID(name, argsCelType, resultType, member)
-	opts := []cel.OverloadOpt{overloadOpt}
-	var funcOpt cel.FunctionOpt
-	if member {
-		funcOpt = cel.MemberOverload(overloadID, argsCelType, resultType, opts...)
-	} else {
-		funcOpt = cel.Overload(overloadID, argsCelType, resultType, opts...)
-	}
-	r.funcs[name] = append(r.funcs[name], funcOpt)
+	r.overloads[name] = append(r.overloads[name], overload{args: args, result: out, member: member, opt: overloadOpt})
 	return nil
 }
 
