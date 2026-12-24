@@ -141,6 +141,11 @@ func (r *Registry) ProgramOptions() []cel.ProgramOption {
 }
 
 // RegisterType registers adapter type with the registry.
+//
+// For a native struct, the struct types of its fields are registered as well,
+// at any depth and through pointers, lists and maps. Registering a type again
+// has no effect. It is an error if two different types have the same name, such
+// as v1.Job from two packages named v1.
 func (r *Registry) RegisterType(refTypes any) error {
 	switch v := refTypes.(type) {
 	case ref.Val:
