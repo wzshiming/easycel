@@ -70,25 +70,119 @@ func (tp *nativeTypeProvider) registerConversionsFunc(fun interface{}) error {
 	return nil
 }
 
-func (tp *nativeTypeProvider) registerNativeType(tagName string, rawType reflect.Type) (t Type, err error) {
-	typeName := rawTypeName(rawType)
-	if _, ok := tp.nativeTypes[typeName]; ok {
-		return nil, fmt.Errorf("native type already registered: %v", typeName)
-	}
-
-	switch rawType.Kind() {
-	case reflect.Struct:
-		t, err = newStructType(tagName, rawType)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if t == nil {
+// registerNativeType registers rawType and every struct type that is reachable
+// through its fields. Nothing is registered if it returns an error.
+func (tp *nativeTypeProvider) registerNativeType(tagName string, rawType reflect.Type) (Type, error) {
+	if rawType.Kind() != reflect.Struct {
 		return nil, fmt.Errorf("unsupported native type: %v", rawType)
 	}
 
-	tp.nativeTypes[typeName] = t
-	return t, nil
+	// The types reachable from a registered type are registered too.
+	typeName := rawTypeName(rawType)
+	if t, ok := tp.nativeTypes[typeName]; ok && t.GetRawType() == rawType {
+		return t, nil
+	}
+
+	structTypes, err := getStructTypes(rawType, tagName)
+	if err != nil {
+		return nil, err
+	}
+	for name, t := range structTypes {
+		if registered, ok := tp.nativeTypes[name]; ok {
+			if err := checkSameType(name, registered.GetRawType(), t.GetRawType()); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for name, t := range structTypes {
+		tp.nativeTypes[name] = t
+	}
+	return structTypes[typeName], nil
+}
+
+var structTypesMap cache[structKey, map[string]Type]
+
+// getStructTypes returns the struct type typ and every struct type that is
+// reachable through its fields, by type name. The result is shared between
+// registries and must not be modified.
+func getStructTypes(typ reflect.Type, tagName string) (map[string]Type, error) {
+	key := structKey{typ: typ, tagName: tagName}
+	entries, ok := structTypesMap.load(key)
+	if ok {
+		return entries, nil
+	}
+	entries = map[string]Type{}
+	if err := collectStructTypes(tagName, typ, entries); err != nil {
+		return nil, err
+	}
+	return structTypesMap.store(key, entries), nil
+}
+
+// checkSameType returns an error if two different types have the same name. Type
+// names hold only the last element of the package path, so that can happen.
+func checkSameType(typeName string, a, b reflect.Type) error {
+	if a == b {
+		return nil
+	}
+	return fmt.Errorf("native type name %v is used by different types: %v and %v",
+		typeName, qualifiedTypeName(a), qualifiedTypeName(b))
+}
+
+// collectStructTypes adds the struct type rawType, and the struct types that are
+// reachable through its fields, to entries. Types already in entries are skipped,
+// which also ends the recursion on types that refer to themselves.
+func collectStructTypes(tagName string, rawType reflect.Type, entries map[string]Type) error {
+	typeName := rawTypeName(rawType)
+	if t, ok := entries[typeName]; ok {
+		return checkSameType(typeName, t.GetRawType(), rawType)
+	}
+
+	t, err := newStructType(tagName, rawType)
+	if err != nil {
+		return err
+	}
+	entries[typeName] = t
+
+	for _, i := range getStructFieldMap(rawType, tagName) {
+		fieldType := rawType.Field(i).Type
+		if !isSupportedType(fieldType) {
+			continue
+		}
+		if err := collectNestedTypes(tagName, fieldType, entries); err != nil {
+			return fmt.Errorf("field %v.%v: %w", typeName, rawType.Field(i).Name, err)
+		}
+	}
+	return nil
+}
+
+// collectNestedTypes looks for struct types in the type of a field, through
+// pointers, lists and maps.
+func collectNestedTypes(tagName string, refType reflect.Type, entries map[string]Type) error {
+	// These are CEL values already, not native structs.
+	if refType == timestampType || refType.Implements(refValType) || reflect.PointerTo(refType).Implements(refValType) {
+		return nil
+	}
+
+	switch refType.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return collectNestedTypes(tagName, refType.Elem(), entries)
+	case reflect.Map:
+		if err := collectNestedTypes(tagName, refType.Key(), entries); err != nil {
+			return err
+		}
+		return collectNestedTypes(tagName, refType.Elem(), entries)
+	case reflect.Struct:
+		return collectStructTypes(tagName, refType, entries)
+	}
+	return nil
+}
+
+// qualifiedTypeName returns the type name with the full package path.
+func qualifiedTypeName(refType reflect.Type) string {
+	if refType.Name() == "" {
+		return refType.String()
+	}
+	return refType.PkgPath() + "." + refType.Name()
 }
 
 func (tp *nativeTypeProvider) registerType(refType any) (Type, error) {
