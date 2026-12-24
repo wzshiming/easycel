@@ -286,15 +286,43 @@ func (tp *nativeTypeProvider) NewValue(typeName string, fields map[string]ref.Va
 		if !refFieldDef.IsExported() || !isSupportedType(refFieldDef.Type) {
 			return types.NewErr("no such field: %s", fieldName)
 		}
-		fieldVal, err := val.ConvertToNative(refFieldDef.Type)
+		refFieldVal, err := convertToNativeValue(val, refFieldDef.Type)
 		if err != nil {
 			return types.NewErr(err.Error())
 		}
 		refField := refVal.FieldByIndex(refFieldDef.Index)
-		refFieldVal := reflect.ValueOf(fieldVal)
 		refField.Set(refFieldVal)
 	}
 	return tp.NativeToValue(refPtr.Interface())
+}
+
+// convertToNativeValue converts the CEL value to a value of the Go type.
+// For a pointer type that the value does not convert to itself, it converts to the element type and takes its address.
+func convertToNativeValue(val ref.Val, typ reflect.Type) (reflect.Value, error) {
+	native, err := val.ConvertToNative(typ)
+	if err == nil {
+		refVal := reflect.ValueOf(native)
+		if !refVal.IsValid() {
+			return reflect.Zero(typ), nil
+		}
+		if refVal.Type().AssignableTo(typ) {
+			return refVal, nil
+		}
+		err = fmt.Errorf("type conversion error from '%v' to '%v'", val.Type(), typ)
+	}
+	if typ.Kind() != reflect.Pointer {
+		return reflect.Value{}, err
+	}
+	if val == types.NullValue {
+		return reflect.Zero(typ), nil
+	}
+	elem, elemErr := convertToNativeValue(val, typ.Elem())
+	if elemErr != nil {
+		return reflect.Value{}, err
+	}
+	ptr := reflect.New(typ.Elem())
+	ptr.Elem().Set(elem)
+	return ptr, nil
 }
 
 // NativeToValue adapts native values to CEL values and will proxy to the composed type adapter
