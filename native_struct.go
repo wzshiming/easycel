@@ -3,6 +3,7 @@ package easycel
 import (
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
@@ -162,13 +163,43 @@ func isSupportedFieldType(refType reflect.Type) bool {
 }
 
 func isSupportedType(refType reflect.Type) bool {
+	// CEL has no type for a list, map or pointer type that holds itself, and going
+	// through its element types would never end.
+	if holdsItself(refType, nil) {
+		return false
+	}
+	return isSupportedKind(refType)
+}
+
+// holdsItself reports whether a pointer, list or map type is its own element
+// type at some depth, with no struct in between, such as `type Tree []Tree`.
+// Only a named type can be. parents holds the named types around refType.
+func holdsItself(refType reflect.Type, parents []reflect.Type) bool {
+	switch refType.Kind() {
+	case reflect.Pointer, reflect.Array, reflect.Slice, reflect.Map:
+	default:
+		return false
+	}
+	if refType.Name() != "" {
+		if slices.Contains(parents, refType) {
+			return true
+		}
+		parents = append(parents, refType)
+	}
+	if refType.Kind() == reflect.Map && holdsItself(refType.Key(), parents) {
+		return true
+	}
+	return holdsItself(refType.Elem(), parents)
+}
+
+func isSupportedKind(refType reflect.Type) bool {
 	switch refType.Kind() {
 	case reflect.Chan, reflect.Complex64, reflect.Complex128, reflect.Func, reflect.UnsafePointer, reflect.Uintptr:
 		return false
 	case reflect.Array, reflect.Slice:
-		return isSupportedType(refType.Elem())
+		return isSupportedKind(refType.Elem())
 	case reflect.Map:
-		return isSupportedType(refType.Key()) && isSupportedType(refType.Elem())
+		return isSupportedKind(refType.Key()) && isSupportedKind(refType.Elem())
 	}
 	return true
 }

@@ -141,6 +141,24 @@ func (r *Registry) ProgramOptions() []cel.ProgramOption {
 }
 
 // RegisterType registers adapter type with the registry.
+//
+// For a native struct, the struct types of its fields are registered as well,
+// at any depth and through pointers, lists and maps, so that the fields of
+// nested values can be selected. Registering a type again has no effect.
+//
+// The name of a type holds the name of its package, not the path, so different
+// types can have the same name, such as v1.Job from two packages named v1. It
+// is an error to call RegisterType with two such types. The type of a field
+// never causes an error. It is left out instead, and the fields of its values
+// can't be selected, if
+//   - another type with the same name was passed to RegisterType;
+//   - the type of another field has the same name, and neither of the two was
+//     passed to RegisterType;
+//   - the name is also the path of a field of a variable, such as config.Server
+//     for the field Server of the variable config, which CEL would otherwise
+//     stop reading;
+//   - the type has a conversion, see RegisterConversion. The types of its
+//     fields are left out as well.
 func (r *Registry) RegisterType(refTypes any) error {
 	switch v := refTypes.(type) {
 	case ref.Val:
@@ -168,6 +186,7 @@ func (r *Registry) RegisterVariable(name string, val interface{}) error {
 		return fmt.Errorf("variable %s type %s not supported", name, typ.String())
 	}
 	r.variables[name] = celType
+	r.nativeTypeProvider.variables[name] = typ
 	return nil
 }
 
