@@ -144,8 +144,11 @@ func (r *Registry) ProgramOptions() []cel.ProgramOption {
 //
 // For a native struct, the struct types of its fields are registered as well,
 // at any depth and through pointers, lists and maps. Registering a type again
-// has no effect. It is an error if two different types have the same name, such
-// as v1.Job from two packages named v1.
+// has no effect.
+//
+// Expressions refer to a native struct by its short name, such as v1.Pod. Types
+// of different packages can share a short name, then their values work as usual
+// but the short name is ambiguous and can't be used in an expression.
 func (r *Registry) RegisterType(refTypes any) error {
 	switch v := refTypes.(type) {
 	case ref.Val:

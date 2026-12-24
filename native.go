@@ -22,6 +22,7 @@ func newNativeTypeProvider(tagName string, adapter types.Adapter, provider types
 		tagName:      tagName,
 		conversions:  make(map[reflect.Type]*convertType),
 		nativeTypes:  make(map[string]Type),
+		shortNames:   make(map[string]Type),
 		baseAdapter:  adapter,
 		baseProvider: provider,
 	}
@@ -33,6 +34,7 @@ type nativeTypeProvider struct {
 	tagName      string
 	conversions  map[reflect.Type]*convertType
 	nativeTypes  map[string]Type
+	shortNames   map[string]Type // by name without package path, nil if ambiguous
 	baseAdapter  types.Adapter
 	baseProvider types.Provider
 }
@@ -96,6 +98,11 @@ func (tp *nativeTypeProvider) registerNativeType(tagName string, rawType reflect
 	}
 	for name, t := range structTypes {
 		tp.nativeTypes[name] = t
+		short := t.GetRawType().String()
+		if other, ok := tp.shortNames[short]; ok && (other == nil || other.GetRawType() != t.GetRawType()) {
+			t = nil
+		}
+		tp.shortNames[short] = t
 	}
 	return structTypes[typeName], nil
 }
@@ -118,14 +125,14 @@ func getStructTypes(typ reflect.Type, tagName string) (map[string]Type, error) {
 	return structTypesMap.store(key, entries), nil
 }
 
-// checkSameType returns an error if two different types have the same name. Type
-// names hold only the last element of the package path, so that can happen.
+// checkSameType returns an error if two different types have the same name. Names
+// hold the package path, but types declared in different functions of a package
+// can still share one.
 func checkSameType(typeName string, a, b reflect.Type) error {
 	if a == b {
 		return nil
 	}
-	return fmt.Errorf("native type name %v is used by different types: %v and %v",
-		typeName, qualifiedTypeName(a), qualifiedTypeName(b))
+	return fmt.Errorf("native type name %v is used by different types", typeName)
 }
 
 // collectStructTypes adds the struct type rawType, and the struct types that are
@@ -177,14 +184,6 @@ func collectNestedTypes(tagName string, refType reflect.Type, entries map[string
 	return nil
 }
 
-// qualifiedTypeName returns the type name with the full package path.
-func qualifiedTypeName(refType reflect.Type) string {
-	if refType.Name() == "" {
-		return refType.String()
-	}
-	return refType.PkgPath() + "." + refType.Name()
-}
-
 func (tp *nativeTypeProvider) registerType(refType any) (Type, error) {
 	switch rt := refType.(type) {
 	case reflect.Type:
@@ -198,6 +197,16 @@ func (tp *nativeTypeProvider) registerType(refType any) (Type, error) {
 	}
 }
 
+// findType finds a type by its full name, or by the short name that expressions
+// use, such as v1.Pod, if only one registered type has it.
+func (tp *nativeTypeProvider) findType(name string) (Type, bool) {
+	if t, ok := tp.nativeTypes[name]; ok {
+		return t, true
+	}
+	t := tp.shortNames[name]
+	return t, t != nil
+}
+
 // EnumValue proxies to the types.Provider configured at the times the NativeTypes
 // option was configured.
 func (tp *nativeTypeProvider) EnumValue(enumName string) ref.Val {
@@ -207,14 +216,14 @@ func (tp *nativeTypeProvider) EnumValue(enumName string) ref.Val {
 // FindIdent looks up natives type instances by qualified identifier, and if not found
 // proxies to the composed types.Provider.
 func (tp *nativeTypeProvider) FindIdent(typeName string) (ref.Val, bool) {
-	if t, found := tp.nativeTypes[typeName]; found {
+	if t, found := tp.findType(typeName); found {
 		return t, true
 	}
 	return tp.baseProvider.FindIdent(typeName)
 }
 
 func (tp *nativeTypeProvider) findStructRawType(structType string) (reflect.Type, bool) {
-	t, found := tp.nativeTypes[structType]
+	t, found := tp.findType(structType)
 	if !found {
 		return nil, false
 	}
@@ -254,7 +263,7 @@ func (tp *nativeTypeProvider) FindStructType(structType string) (*types.Type, bo
 		return nil, false
 	}
 
-	_, found = tp.nativeTypes[structType]
+	_, found = tp.findType(structType)
 	if !found {
 		return tp.baseProvider.FindStructType(structType)
 	}
@@ -358,7 +367,7 @@ func (tp *nativeTypeProvider) FindStructFieldType(structType, fieldName string) 
 
 // NewValue implements the types.Provider interface method.
 func (tp *nativeTypeProvider) NewValue(typeName string, fields map[string]ref.Val) ref.Val {
-	t, found := tp.nativeTypes[typeName]
+	t, found := tp.findType(typeName)
 	if !found {
 		return tp.baseProvider.NewValue(typeName, fields)
 	}
