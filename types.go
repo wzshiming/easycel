@@ -157,6 +157,10 @@ func getTrait(typ reflect.Type) int {
 	return typeTraitMap.store(typ, trait)
 }
 
+var typeNameMap cache[reflect.Type, string]
+
+// rawTypeName returns the CEL type name of rawType. Native structs are named with
+// the full package path, so that types of different packages have different names.
 func rawTypeName(rawType reflect.Type) string {
 	switch rawType {
 	case typesTimestampType, timestampType:
@@ -164,5 +168,16 @@ func rawTypeName(rawType reflect.Type) string {
 	case typesDurationType, durationType:
 		return "google.protobuf.Duration"
 	}
-	return rawType.String()
+
+	name, ok := typeNameMap.load(rawType)
+	if ok {
+		return name
+	}
+	name = rawType.String()
+	// Types that implement ref.Val choose their own name, usually the short one.
+	if rawType.Kind() == reflect.Struct && rawType.Name() != "" &&
+		!rawType.Implements(refValType) && !reflect.PointerTo(rawType).Implements(refValType) {
+		name = rawType.PkgPath() + "." + rawType.Name()
+	}
+	return typeNameMap.store(rawType, name)
 }

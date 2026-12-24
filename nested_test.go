@@ -2,8 +2,6 @@ package easycel_test
 
 import (
 	htmltemplate "html/template"
-	"reflect"
-	"strings"
 	"testing"
 	texttemplate "text/template"
 	"time"
@@ -127,53 +125,94 @@ func TestRegisterNestedTypes(t *testing.T) {
 	}
 }
 
-func TestRegisterTypeNameConflict(t *testing.T) {
-	// Both types are named template.Template.
-	type conflict struct {
-		Before nestedMeta
-		Text   texttemplate.Template
-		HTML   *htmltemplate.Template
+// Both types have the short name template.Template.
+type sameNameTypes struct {
+	Text texttemplate.Template
+	HTML *htmltemplate.Template
+	Meta nestedMeta
+}
+
+func TestRegisterTypesWithSameShortName(t *testing.T) {
+	registrations := map[string][]any{
+		"nested":            {sameNameTypes{}},
+		"separate":          {texttemplate.Template{}, htmltemplate.Template{}, sameNameTypes{}},
+		"separate reversed": {htmltemplate.Template{}, texttemplate.Template{}, sameNameTypes{}},
 	}
+	for name, typs := range registrations {
+		t.Run(name, func(t *testing.T) {
+			registry := easycel.NewRegistry("test")
+			for _, typ := range typs {
+				if err := registry.RegisterType(typ); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, err := range []error{
+				registry.RegisterVariable("self", sameNameTypes{}),
+				registry.RegisterFunction("kind", func(texttemplate.Template) string { return "text" }),
+				registry.RegisterFunction("kind", func(*htmltemplate.Template) string { return "html" }),
+			} {
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			env, err := easycel.NewEnvironment(cel.Lib(registry))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			vars := map[string]any{"self": sameNameTypes{HTML: htmltemplate.New("html")}}
+			for _, src := range []string{
+				`kind(self.Text) == "text"`,
+				`kind(self.HTML) == "html"`,
+				// A field that only html/template.Template has.
+				`!has(self.HTML.Tree)`,
+				`easycel_test.nestedMeta{Name: "a"}.Name == "a"`,
+			} {
+				program, err := env.Program(src)
+				if err != nil {
+					t.Errorf("%s: %v", src, err)
+					continue
+				}
+				got, _, err := program.Eval(vars)
+				if err != nil {
+					t.Errorf("%s: %v", src, err)
+					continue
+				}
+				if got != types.True {
+					t.Errorf("%s: got %v, want true", src, got)
+				}
+			}
+
+			if _, err := env.Program(`template.Template{}`); err == nil {
+				t.Error("want an error for an ambiguous short name")
+			}
+		})
+	}
+}
+
+func TestRegisterTypeNameConflict(t *testing.T) {
+	// Types declared in functions have the same full name.
+	first := func() any {
+		type local struct{ A string }
+		return local{}
+	}()
+	second := func() any {
+		type local struct {
+			Meta nestedMeta
+			B    string
+		}
+		return local{}
+	}()
+
 	registry := easycel.NewRegistry("test")
-	err := registry.RegisterType(conflict{})
-	if err == nil {
+	if err := registry.RegisterType(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.RegisterType(second); err == nil {
 		t.Fatal("want an error for two types with the same name")
 	}
-	for _, want := range []string{"text/template.Template", "html/template.Template"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not name %s", err, want)
-		}
-	}
-	for _, typ := range []reflect.Type{reflect.TypeOf(conflict{}), reflect.TypeOf(nestedMeta{})} {
-		if _, ok := registry.FindStructType(typ.String()); ok {
-			t.Errorf("%v is registered after an error", typ)
-		}
-	}
-
-	// The types also conflict if they are registered separately.
-	registry = easycel.NewRegistry("test")
-	if err := registry.RegisterType(texttemplate.Template{}); err != nil {
-		t.Fatal(err)
-	}
-	type html struct {
-		Before nestedMeta
-		HTML   *htmltemplate.Template
-	}
-	if err := registry.RegisterType(html{}); err == nil {
-		t.Fatal("want an error for a type with the name of a registered type")
-	}
-	if _, ok := registry.FindStructType(reflect.TypeOf(html{}).String()); ok {
-		t.Error("the type is registered after an error")
-	}
-
-	// A field that CEL can't see does not count.
-	type hidden struct {
-		Text texttemplate.Template
-		HTML *htmltemplate.Template `easycel:"-"`
-	}
-	registry = easycel.NewRegistry("test")
-	if err := registry.RegisterType(hidden{}); err != nil {
-		t.Fatal(err)
+	if _, ok := registry.FindStructType("easycel_test.nestedMeta"); ok {
+		t.Error("nestedMeta is registered after an error")
 	}
 }
 
