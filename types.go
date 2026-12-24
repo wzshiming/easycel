@@ -96,6 +96,8 @@ func getTypeValue(rawType reflect.Type) (typ *types.Type) {
 		typ = cel.MapType(getTypeValue(rawType.Key()), getTypeValue(rawType.Elem()))
 	case reflect.Ptr:
 		typ = cel.NullableType(getTypeValue(rawType.Elem()))
+	case reflect.Interface:
+		typ = cel.DynType
 	}
 
 	return typeValueMap.store(rawType, typ)
